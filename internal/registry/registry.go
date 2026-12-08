@@ -1,16 +1,22 @@
 package registry
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"gorm.io/gorm"
 	"log"
+	"github.com/j0shed/htln-trk/internal/adapter/hotline"
 	"github.com/j0shed/htln-trk/internal/config"
+	"github.com/j0shed/htln-trk/internal/core"
 	"github.com/j0shed/htln-trk/internal/db"
 	"github.com/j0shed/htln-trk/internal/proto/client"
 	"github.com/j0shed/htln-trk/internal/proto/server"
 	"net"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -22,7 +28,15 @@ type Registry struct {
 	federatedServerStore  *db.FederatedServerStore
 	staticServerStore     *db.StaticServerStore
 	registeredServerStore *db.RegisteredServerStore
+	probeSem              chan struct{}
 }
+
+const (
+	// maxConcurrentProbes bounds how many liveness probes run at once.
+	maxConcurrentProbes = 8
+	// bigRedHTrackerPort is the port recorded for the BigRedH source tracker.
+	bigRedHTrackerPort = 5498
+)
 
 var (
 	RegistryInstance *Registry
@@ -68,6 +82,18 @@ func NewRegistry(cfg *config.Config, passwordConfig *config.PasswordConfig) erro
 		federatedServerStore:  federatedServerStore,
 		staticServerStore:     staticServerStore,
 		registeredServerStore: registeredServerStore,
+		probeSem:              make(chan struct{}, maxConcurrentProbes),
+	}
+
+	// Seed the BigRedH source tracker so it shows in the tracker
+	// registry even before the first poll. BigRedH is an HTTP JSON
+	// source, not an HTRK endpoint.
+	if cfg.BigRedH.Enabled {
+		if _, err := newReg.federatedTrackerStore.GetFederatedTracker(hotline.BigRedHTrackerHost, bigRedHTrackerPort); err != nil {
+			if _, err := newReg.federatedTrackerStore.RegisterFederatedTracker(hotline.BigRedHTrackerHost, bigRedHTrackerPort, "BigRedH", "BigRedH aggregator (HTTP JSON source)", 0, 0); err != nil {
+				return err
+			}
+		}
 	}
 
 	for idx, entry := range cfg.TrackerFederation.TrackerEntries {
@@ -115,9 +141,175 @@ func NewRegistry(cfg *config.Config, passwordConfig *config.PasswordConfig) erro
 		}
 	}()
 
+	// Liveness probing: probe before first listing, recheck hourly.
+	go newReg.livenessLoop()
+
+	// BigRedH JSON source: poll on the configured interval.
+	go newReg.bigRedHLoop()
+
 	RegistryInstance = newReg
 	return nil
 
+}
+
+// probeDue reports whether a server is due for a probe. A server that
+// has never been probed is due immediately. An unverified server with
+// fewer than MaxFailures consecutive failures is probed on the
+// unverified interval so a new registration is listed quickly. Every
+// other server is probed on the recheck interval.
+func (r *Registry) probeDue(verified bool, failures int, lastProbe time.Time) bool {
+	if lastProbe.IsZero() {
+		return true
+	}
+	interval := r.cfg.Liveness.RecheckInterval
+	if !verified && failures < r.cfg.Liveness.MaxFailures {
+		interval = r.cfg.Liveness.UnverifiedInterval
+	}
+	return time.Since(lastProbe) >= interval
+}
+
+// livenessLoop probes due servers once a minute. Probes run in
+// goroutines bounded by the semaphore so one slow server cannot stall
+// the loop.
+func (r *Registry) livenessLoop() {
+	ticker := time.NewTicker(1 * time.Minute)
+	for range ticker.C {
+		r.probeAllServers()
+	}
+}
+
+func (r *Registry) probeAllServers() {
+	if servers, err := r.registeredServerStore.GetAllRegisteredServers(); err == nil {
+		for _, srv := range servers {
+			if r.probeDue(srv.Verified, srv.Failures, srv.LastProbe) {
+				srv := srv
+				go r.probeRegistered(srv)
+			}
+		}
+	} else {
+		log.Println(err)
+	}
+	if servers, err := r.federatedServerStore.GetAllFederatedServers(); err == nil {
+		for _, srv := range servers {
+			if r.probeDue(srv.Verified, srv.Failures, srv.LastProbe) {
+				srv := srv
+				go r.probeFederated(srv)
+			}
+		}
+	} else {
+		log.Println(err)
+	}
+}
+
+// applyProbeResult folds one probe result into the stored liveness
+// state. A success clears failures, marks the server verified and
+// online. A failure grows the failure count; the server stays online
+// until it hits MaxFailures consecutive failures, then it is delisted
+// but kept in the record as last seen, not advertised.
+func applyProbeResult(online bool, wasOnline, wasVerified bool, failures int, maxFailures int) (newOnline, newVerified bool, newFailures int) {
+	if online {
+		return true, true, 0
+	}
+	failures++
+	if failures >= maxFailures {
+		return false, wasVerified, failures
+	}
+	return wasOnline, wasVerified, failures
+}
+
+func (r *Registry) probeRegistered(srv db.RegisteredServer) {
+	r.probeSem <- struct{}{}
+	defer func() { <-r.probeSem }()
+	online, err := hotline.Probe(srv.Host, srv.Port, r.cfg.Liveness.ProbeTimeout)
+	if err != nil {
+		log.Printf("Liveness probe failed for %s (%s:%d): %v", srv.Name, srv.Host, srv.Port, err)
+	}
+	newOnline, newVerified, newFailures := applyProbeResult(online, srv.Online, srv.Verified, srv.Failures, r.cfg.Liveness.MaxFailures)
+	if err := r.registeredServerStore.SetRegisteredLiveness(srv.PassID, newOnline, newVerified, newFailures, time.Now()); err != nil {
+		log.Println(err)
+	}
+	if online && !srv.Verified {
+		log.Printf("Liveness probe verified %s (%s:%d)", srv.Name, srv.Host, srv.Port)
+	}
+}
+
+func (r *Registry) probeFederated(srv db.FederatedServer) {
+	r.probeSem <- struct{}{}
+	defer func() { <-r.probeSem }()
+	online, err := hotline.Probe(srv.Host, srv.Port, r.cfg.Liveness.ProbeTimeout)
+	if err != nil {
+		log.Printf("Liveness probe failed for %s (%s:%d): %v", srv.Name, srv.Host, srv.Port, err)
+	}
+	newOnline, newVerified, newFailures := applyProbeResult(online, srv.Online, srv.Verified, srv.Failures, r.cfg.Liveness.MaxFailures)
+	if err := r.federatedServerStore.SetFederatedLiveness(srv.TrackerHost, srv.TrackerPort, srv.Host, srv.Port, newOnline, newVerified, newFailures, time.Now()); err != nil {
+		log.Println(err)
+	}
+}
+
+// bigRedHLoop fetches the BigRedH JSON directory on the configured
+// interval. BigRedH is a source, not a dependency: a failed poll is
+// logged and the last good list stays in SQLite.
+func (r *Registry) bigRedHLoop() {
+	if !r.cfg.BigRedH.Enabled {
+		return
+	}
+	r.pollBigRedH()
+	ticker := time.NewTicker(r.cfg.BigRedH.PollInterval)
+	for range ticker.C {
+		r.pollBigRedH()
+	}
+}
+
+func (r *Registry) pollBigRedH() {
+	client := hotline.NewBigRedHClient()
+	client.ServersURL = r.cfg.BigRedH.ServersURL
+	client.LiveURL = r.cfg.BigRedH.LiveURL
+	start := time.Now()
+	records, _, err := client.Fetch()
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		log.Printf("BigRedH poll failed: %v", err)
+		if herr := r.federatedTrackerStore.UpdateTrackerHealth(hotline.BigRedHTrackerHost, bigRedHTrackerPort, "error", latency, err.Error(), "", false); herr != nil {
+			log.Println(herr)
+		}
+		return
+	}
+	for _, rec := range records {
+		_, err := r.federatedServerStore.GetFederatedServer(hotline.BigRedHTrackerHost, bigRedHTrackerPort, rec.Host, rec.Port)
+		if err != nil {
+			// New server: trust BigRedH's live status for the first
+			// listing, then the liveness loop rechecks it directly.
+			if _, err := r.federatedServerStore.RegisterFederatedServer(hotline.BigRedHTrackerHost, bigRedHTrackerPort, rec.Host, rec.Port, rec.Name, rec.Description, rec.Users, 0, 0); err != nil {
+				log.Println(err)
+				continue
+			}
+			if err := r.federatedServerStore.SetFederatedLiveness(hotline.BigRedHTrackerHost, bigRedHTrackerPort, rec.Host, rec.Port, rec.Online, true, 0, time.Now()); err != nil {
+				log.Println(err)
+			}
+		} else {
+			// Existing server: update descriptive fields only, so a
+			// BigRedH poll never overwrites local liveness state.
+			if err := r.federatedServerStore.UpdateFederatedServer(hotline.BigRedHTrackerHost, bigRedHTrackerPort, rec.Host, rec.Port, rec.Name, rec.Description, rec.Users, 0, 0); err != nil {
+				log.Println(err)
+			}
+		}
+	}
+	if err := r.federatedTrackerStore.UpdateTrackerHealth(hotline.BigRedHTrackerHost, bigRedHTrackerPort, "answering", latency, "", listHash(records), true); err != nil {
+		log.Println(err)
+	}
+	log.Printf("BigRedH poll: %d servers in %dms", len(records), latency)
+}
+
+// listHash hashes the sorted server addresses of a fetch, so a tracker
+// returning the same list for days can be flagged stale.
+func listHash(records []core.ServerRecord) string {
+	keys := make([]string, 0, len(records))
+	for _, rec := range records {
+		keys = append(keys, rec.Host+":"+strconv.Itoa(int(rec.Port)))
+	}
+	sort.Strings(keys)
+	sum := sha256.Sum256([]byte(strings.Join(keys, ",")))
+	return hex.EncodeToString(sum[:])
 }
 
 func (r *Registry) getAllStaticServers() ([]client.ServerMessage, error) {
@@ -152,6 +344,10 @@ func (r *Registry) getAllRegisteredServers() ([]client.ServerMessage, error) {
 	serverMessages := make([]client.ServerMessage, 0)
 
 	for _, server := range registeredServers {
+		// Never list a server that has never answered a probe.
+		if !server.Verified || !server.Online {
+			continue
+		}
 		if serverMessage, err := client.BuildRegisteredServerMessage(server); err != nil {
 			return nil, err
 		} else {
@@ -186,6 +382,10 @@ func (r *Registry) getAllFederatedServers() ([]client.ServerMessage, error) {
 		}
 
 		for _, server := range federatedServers {
+			// Never list a server that has never answered a probe.
+			if !server.Verified || !server.Online {
+				continue
+			}
 			if serverMessage, err := client.BuildFederatedServerMessage(server); err != nil {
 				return nil, err
 			} else {
