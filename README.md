@@ -34,20 +34,37 @@ Magnetron in the first adaptation:
 
 What is planned on top of Magnetron, and not yet built:
 
-- HTTP API in the v3 shape (`GET /api/v1/servers`, `/api/v1/trackers`,
-  `/api/v1/tracker/info`, `/api/v1/tracker/stats`), with the existing
-  `/api/trackers` shape kept as a back-compat alias.
 - Search page at htln.fyi (server directory plus tracker directory).
-- Liveness probing: guest-login check before first listing, hourly
-  recheck, delist after 3 consecutive failures.
-- BigRedH HTTP JSON as a source, alongside direct HTRK polls.
+  The HTTP API already serves everything the page needs.
 - Per-protocol adapters (KDX, Carracho, GameSpy, BBS) as mini mods.
 - HTRK v3 (TLV records, search, paging, HMAC registration) after v1
   is live.
 
+## What v1 added (2026-12-08)
+
+- HTTP API in the v3 shape: `GET /api/v1/servers` (search `q`,
+  `protocol`, `online`, `page`, `limit`), `GET /api/v1/servers/{addr}`,
+  `GET /api/v1/servers/{addr}/info` (empty in v1), `GET
+  /api/v1/trackers`, `GET /api/v1/tracker/info`, `GET
+  /api/v1/tracker/stats`, `GET /api/v1/health`. Envelope is `{data,
+  error}`. The old `/api/trackers` shape is kept as a back-compat
+  alias, so the web client Directory keeps working unchanged. The
+  old Magnetron REST shapes are superseded and their routes are no
+  longer registered.
+- Liveness probing: a TRTP hello plus guest login probe before first
+  listing, hourly recheck, delist after 3 consecutive failures. A
+  server that has never answered a probe is never listed, in the HTRK
+  listing or the HTTP API.
+- BigRedH HTTP JSON source: servers.json plus live.json polled every
+  15 minutes, merged with direct registrations, deduped by (protocol,
+  host, port). BigRedH is a source, not a dependency: if it goes down,
+  the last good list stays in SQLite.
+- Aggregator core: normalized server record, dedupe (best entry wins,
+  sources merged), search filter, tracker health records.
+
 See `TRACKER_CODEBASE_NOTE_2026-12-08.md` in the Hotline 2.0 workspace
-for the codebase decision, and the tracker service spec (being written
-in parallel) for the full design.
+for the codebase decision, `BUILD_NOTE_2026-12-08-v1-api.md` for this
+build, and the tracker service spec for the full design.
 
 ## Getting Started
 
