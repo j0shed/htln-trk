@@ -19,6 +19,16 @@ type FederatedTracker struct {
 	FirstSeen    time.Time
 	LastSeen     time.Time
 	TrackerOrder uint16 `gorm:"not null"`
+	// Health, owned by the poll loops. Status is answering, down,
+	// error, or dead. ListHash is the hash of the last fetched server
+	// list; a tracker whose hash has not changed in 7 days is stale.
+	Status              string
+	LatencyMs           int64
+	LastFetch           time.Time
+	LastSuccess         time.Time
+	LastError           string
+	ListHash            string
+	ConsecutiveFailures int
 }
 
 type FederatedTrackerStore struct {
@@ -76,4 +86,29 @@ func (s *FederatedTrackerStore) GetFederatedTrackers() ([]FederatedTracker, erro
 	err := s.db.Find(&trackers).Order("tracker_order").Error
 
 	return trackers, err
+}
+
+// UpdateTrackerHealth records one poll result for a tracker. LastFetch
+// always advances. On success LastSuccess advances, the failure count
+// resets, and the list hash is stored. On failure the failure count
+// grows and the error is stored.
+func (s *FederatedTrackerStore) UpdateTrackerHealth(host string, port uint16, status string, latencyMs int64, lastError, listHash string, success bool) error {
+	tracker, err := s.GetFederatedTracker(host, port)
+	if err != nil {
+		return err
+	}
+	updates := FederatedTracker{
+		Status:    status,
+		LatencyMs: latencyMs,
+		LastFetch: time.Now(),
+		LastError: lastError,
+	}
+	if success {
+		updates.LastSuccess = time.Now()
+		updates.ConsecutiveFailures = 0
+		updates.ListHash = listHash
+	} else {
+		updates.ConsecutiveFailures = tracker.ConsecutiveFailures + 1
+	}
+	return s.db.Model(&FederatedTracker{}).Where("host = ? AND port = ?", host, port).Select("Status", "LatencyMs", "LastFetch", "LastSuccess", "LastError", "ListHash", "ConsecutiveFailures").Updates(updates).Error
 }
