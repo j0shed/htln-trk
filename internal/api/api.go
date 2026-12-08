@@ -21,6 +21,7 @@ type RestService struct {
 	federatedServerStore  *db.FederatedServerStore
 	staticServerStore     *db.StaticServerStore
 	registeredServerStore *db.RegisteredServerStore
+	startedAt             time.Time
 }
 
 type StaticServersDocument struct {
@@ -130,6 +131,7 @@ func NewRestService(cfg *config.Config) error {
 		federatedServerStore:  federatedServerStore,
 		staticServerStore:     staticServerStore,
 		registeredServerStore: registeredServerStore,
+		startedAt:             time.Now(),
 	}
 
 	return nil
@@ -387,12 +389,9 @@ func (r *RestService) Serve() {
 
 	log.Printf("Serving REST clients from %s", r.cfg.RestConfig.Host)
 
-	if r.cfg.RestConfig.EnableTls {
+	r.registerV3Routes()
 
-		http.HandleFunc("GET /api/v1/servers/static/", r.BearerTokenMiddleware(r.getStaticServers))
-		http.HandleFunc("GET /api/v1/servers/registered/", r.BearerTokenMiddleware(r.getRegisteredServers))
-		http.HandleFunc("GET /api/v1/servers/federated/", r.BearerTokenMiddleware(r.getFederatedServers))
-		http.HandleFunc("GET /api/v1/trackers/federated/", r.BearerTokenMiddleware(r.getFederatedTrackers))
+	if r.cfg.RestConfig.EnableTls {
 
 		tlsConfig := &tls.Config{
 			MinVersion:       tls.VersionTLS12,
@@ -419,11 +418,13 @@ func (r *RestService) Serve() {
 
 	} else {
 
-		http.HandleFunc("GET /api/v1/servers/static/", r.getStaticServers)
-		http.HandleFunc("GET /api/v1/servers/registered/", r.getRegisteredServers)
-		http.HandleFunc("GET /api/v1/servers/federated/", r.getFederatedServers)
-		http.HandleFunc("GET /api/v1/trackers/federated/", r.getFederatedTrackers)
-
+		// The Magnetron REST shapes (static, registered, federated) are
+		// superseded by the v3 API registered above, which serves the
+		// same data in the v3 shape plus trackers, info, stats, health,
+		// and the /api/trackers back-compat alias. Their subtree
+		// patterns conflict with the v3 wildcard routes in Go's mux,
+		// so they are not registered. The handler methods stay in the
+		// file as vendored Magnetron code.
 		err := http.ListenAndServe(r.cfg.RestConfig.Host, nil)
 
 		if err != nil {
