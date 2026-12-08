@@ -28,4 +28,14 @@ RestApi:
   KeyFile: key.pem
   EnableTokenAuth: false
   TokenAuthFile: "./tokens.yml"
+Liveness:
+  ProbeTimeout: 10s
+  RecheckInterval: 1h
+  UnverifiedInterval: 1m
+  MaxFailures: 3
+BigRedH:
+  Enabled: true
+  ServersURL: "https://tracker.bigredh.com/data/servers.json"
+  LiveURL: "https://tracker.bigredh.com/data/live.json"
+  PollInterval: 15m
   
