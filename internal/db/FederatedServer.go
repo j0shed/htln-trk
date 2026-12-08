@@ -22,6 +22,13 @@ type FederatedServer struct {
 	ServerOrder       uint16
 	LastSeen          time.Time
 	FirstSeen         time.Time
+	// Liveness state, owned by the liveness loop, same meaning as on
+	// RegisteredServer. BigRedH imports set these from live.json;
+	// direct HTRK polls start unverified and offline.
+	Online    bool
+	Verified  bool
+	Failures  int
+	LastProbe time.Time
 }
 
 type FederatedServerStore struct {
@@ -79,6 +86,25 @@ func (s *FederatedServerStore) GetFederatedServers(trackerHost string, trackerPo
 	var servers []FederatedServer
 	err := s.db.Where("tracker_host = ? AND tracker_port = ?", trackerHost, trackerPort).Find(&servers).Order("server_order").Error
 	return servers, err
+}
+
+// GetAllFederatedServers returns every federated server, from every
+// source tracker, for the liveness loop and the HTTP API.
+func (s *FederatedServerStore) GetAllFederatedServers() ([]FederatedServer, error) {
+	var servers []FederatedServer
+	err := s.db.Find(&servers).Error
+	return servers, err
+}
+
+// SetFederatedLiveness records a probe result. Only the liveness
+// fields change; descriptive fields and first seen are untouched.
+func (s *FederatedServerStore) SetFederatedLiveness(trackerHost string, trackerPort uint16, host string, port uint16, online, verified bool, failures int, lastProbe time.Time) error {
+	return s.db.Model(&FederatedServer{}).Where("tracker_host = ? AND tracker_port = ? AND host = ? AND port = ?", trackerHost, trackerPort, host, port).Select("Online", "Verified", "Failures", "LastProbe").Updates(FederatedServer{
+		Online:    online,
+		Verified:  verified,
+		Failures:  failures,
+		LastProbe: lastProbe,
+	}).Error
 }
 
 func (s *FederatedServerStore) ExpireFederatedServers(expiration time.Duration) error {
