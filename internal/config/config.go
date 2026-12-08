@@ -25,6 +25,29 @@ type Config struct {
 	PasswordFile      string                  `yaml:"PasswordFile"`                         // Path to the password file
 	TrackerFederation TrackerFederationConfig `yaml:"TrackerFederation"`                    // Tracker federation configuration
 	RestConfig        RestConfig              `yaml:"RestApi"`                              // Rest API configuration
+	Liveness          LivenessConfig          `yaml:"Liveness"`                             // Liveness probing configuration
+	BigRedH           BigRedHConfig           `yaml:"BigRedH"`                              // BigRedH HTTP JSON source configuration
+}
+
+// LivenessConfig tunes the liveness probe loop. New registrations are
+// probed on the unverified interval until they answer or hit
+// MaxFailures, then on the recheck interval like every other server.
+// A server that fails MaxFailures consecutive checks is delisted.
+type LivenessConfig struct {
+	ProbeTimeout       time.Duration `yaml:"ProbeTimeout"`
+	RecheckInterval    time.Duration `yaml:"RecheckInterval"`
+	UnverifiedInterval time.Duration `yaml:"UnverifiedInterval"`
+	MaxFailures        int           `yaml:"MaxFailures"`
+}
+
+// BigRedHConfig tunes the BigRedH HTTP JSON source. BigRedH is a
+// source, not a dependency: if it goes down, the service keeps serving
+// its last good list from SQLite.
+type BigRedHConfig struct {
+	Enabled      bool          `yaml:"Enabled"`
+	ServersURL   string        `yaml:"ServersURL"`
+	LiveURL      string        `yaml:"LiveURL"`
+	PollInterval time.Duration `yaml:"PollInterval"`
 }
 
 type StaticEntry struct {
@@ -194,6 +217,34 @@ func GetDefaultConfig() Config {
 	}
 	return c
 
+}
+
+// ApplyDefaults fills zero-valued liveness and BigRedH settings with
+// the v1 defaults, so config files generated before those sections
+// existed still work. A BigRedH section with no URLs at all is
+// treated as absent and enabled with the defaults; an explicit
+// Enabled false with URLs present stays disabled.
+func (c *Config) ApplyDefaults() {
+	if c.Liveness.ProbeTimeout == 0 {
+		c.Liveness.ProbeTimeout = 10 * time.Second
+	}
+	if c.Liveness.RecheckInterval == 0 {
+		c.Liveness.RecheckInterval = time.Hour
+	}
+	if c.Liveness.UnverifiedInterval == 0 {
+		c.Liveness.UnverifiedInterval = time.Minute
+	}
+	if c.Liveness.MaxFailures == 0 {
+		c.Liveness.MaxFailures = 3
+	}
+	if c.BigRedH.ServersURL == "" {
+		c.BigRedH.Enabled = true
+		c.BigRedH.ServersURL = "https://tracker.bigredh.com/data/servers.json"
+		c.BigRedH.LiveURL = "https://tracker.bigredh.com/data/live.json"
+	}
+	if c.BigRedH.PollInterval == 0 {
+		c.BigRedH.PollInterval = 15 * time.Minute
+	}
 }
 
 func ReadConfigFile(path string) Config {
