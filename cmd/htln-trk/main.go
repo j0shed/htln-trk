@@ -176,6 +176,9 @@ func serve(cCtx *cli.Context) error {
 
 	configPath := cCtx.Args().First()
 	cfg := config.ReadConfigFile(configPath)
+	cfg.ApplyDefaults()
+
+	api.Version = htlnTrkVersion
 
 	var passwordCfg *config.PasswordConfig
 	if cfg.EnablePasswords {
